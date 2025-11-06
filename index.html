@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+<title>Roundabout Merge — Simple Game</title>
+<style>
+  html,body{height:100%;margin:0;background:#eef2f6;font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial;}
+  #gameWrap{display:flex;flex-direction:column;height:100%;align-items:center;justify-content:center;padding:12px;box-sizing:border-box;}
+  canvas{background:transparent;border-radius:12px;touch-action:none;}
+  .hud{width:100%;max-width:680px;display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;}
+  .panel{background:#fff;border-radius:10px;padding:8px 12px;box-shadow:0 6px 18px rgba(20,30,60,0.08);display:flex;gap:12px;align-items:center;}
+  .btn{display:inline-flex;align-items:center;justify-content:center;border-radius:8px;padding:12px 18px;font-weight:700;user-select:none;touch-action:manipulation;background:#0b84ff;color:white;border:none;box-shadow:0 6px 12px rgba(11,132,255,0.18);}
+  .btn.secondary{background:#4a5568;box-shadow:0 6px 12px rgba(74,85,104,0.12);}
+  .btn:active{transform:translateY(1px);}
+  .controls{display:flex;gap:10px;}
+  .info{font-size:14px;color:#2d3748;}
+  .small{font-size:12px;color:#617;opacity:0.9;}
+  .mobile-controls{display:flex;gap:10px;margin-top:10px;width:100%;max-width:680px;justify-content:center;}
+  .bigbtn{flex:1;padding:18px;border-radius:12px;font-size:18px;}
+  .queue{min-width:160px;text-align:center;}
+  footer{font-size:12px;color:#6b7280;margin-top:8px;text-align:center;}
+  /* crash flash */
+  #flash{position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none;background:radial-gradient(circle at center, rgba(255,80,60,0.35), rgba(255,80,60,0.05) 20%, transparent 50%);opacity:0;transition:opacity 220ms;}
+  @media (min-width:760px){ #gameWrap{padding:24px;} }
+</style>
+</head>
+<body>
+<div id="gameWrap">
+  <div class="hud">
+    <div class="panel">
+      <div style="display:flex;flex-direction:column;">
+        <div class="info">Approach: <strong>South</strong></div>
+        <div class="small">Style: Cartoony | Speeds: steady</div>
+      </div>
+      <div style="width:18px"></div>
+      <div class="info">Score: <span id="score">0</span></div>
+      <div class="info">Crashes: <span id="crashCount">0</span></div>
+      <div style="width:8px"></div>
+      <div class="queue">Waiting: <span id="queueCount">0</span></div>
+    </div>
+    <div class="panel">
+      <div class="info">Tap A to spawn. Tap B to merge when safe.</div>
+    </div>
+  </div>
+
+  <div style="position:relative;display:flex;flex-direction:column;align-items:center;gap:6px;">
+    <canvas id="game" width="720" height="720"></canvas>
+    <div id="flash"></div>
+    <div class="mobile-controls">
+      <button id="btnA" class="btn bigbtn">Button A<br><small>Spawn</small></button>
+      <button id="btnB" class="btn bigbtn secondary">Button B<br><small>Merge</small></button>
+    </div>
+  </div>
+  <footer>South approach controlled. Crashes show an animation but play continues.</footer>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width;
+  const H = canvas.height;
+  const center = {x: W/2, y: H/2};
+  const outerR = Math.min(W,H)*0.37;
+  const innerR = outerR*0.54;
+  const laneR = (outerR+innerR)/2;
+  const carLength = 28;
+  const carWidth = 14;
+
+  // Simulation params (as requested)
+  const steadyAngularSpeed = 0.7 * Math.PI / 180; // radians per frame ~ steady
+  const spawnIntervalOther = 1300; // ms between random arrivals on other approaches (approx)
+  const carColors = ['#e63946','#f77f00','#2a9d8f','#577590','#8a2be2','#f9844a'];
+  const mergeGapAngle = 0.50; // radians required gap to merge safely (~28.6 degrees)
+
+  let score = 0, crashes = 0;
+  let lastOtherSpawn = 0;
+
+  // Cars on roundabout: objects with angle (radians), speed (rad/s), id
+  let circleCars = [];
+  let nextCarId = 1;
+
+  // Controlled approach queue (south)
+  let approachQueue = [];
+
+  const entryAngle = Math.PI/2; // South approach enters at 90deg (pointing downward), but for our canvas y increases downward.
+  // We'll use angles where 0 rad is to the right (east) and positive rotates clockwise to match canvas (we'll adapt).
+  // To make clockwise motion, we'll ADD angle.
+
+  // Pre-populate circle with a couple of cars
+  function spawnCircleCar(angle) {
+    circleCars.push({id: nextCarId++, angle: angle, speed: steadyAngularSpeed, color: carColors[Math.floor(Math.random()*carColors.length)]});
+  }
+
+  // Convert angle (radians) to canvas coordinates on laneR
+  function polarToXY(angle) {
+    // angle 0 -> to right, positive clockwise
+    const x = center.x + laneR * Math.cos(angle);
+    const y = center.y + laneR * Math.sin(angle);
+    return {x,y};
+  }
+
+  // Randomly spawn some initial cars
+  spawnCircleCar(-0.8);
+  spawnCircleCar(1.3);
+  spawnCircleCar(3.1);
+
+  // Other approaches randomly spawn cars that merge automatically (not controlled by player)
+  function spawnOtherApproachCar() {
+    // choose one of the 3 other approaches (N,E,W) and spawn a car that will attempt to merge
+    const approaches = [
+      {angle: -Math.PI/2}, // North approach enters at -90deg
+      {angle: 0},          // East approach enters at 0deg
+      {angle: Math.PI},    // West approach enters at 180deg
+    ];
+    const a = approaches[Math.floor(Math.random()*approaches.length)].angle;
+    // We will attempt to merge by checking gap and either merge safely or wait until gap crop open
+    // For simplicity, these 'auto' cars will merge when safe
+    const car = {id: nextCarId++, waiting:true, approachAngle:a, color:'#222'};
+    // Find a small waiting queue for that approach (we'll merge after short delay trying to find gap)
+    setTimeout(() => tryMergeFromOther(car), 200 + Math.random()*900);
+  }
+
+  function tryMergeFromOther(car) {
+    // compute nearest car angle ahead from approach angle, if gap >= mergeGapAngle, put onto circle
+    const gap = computeGapAtEntry(car.approachAngle);
+    if (gap >= mergeGapAngle) {
+      // determine spawn angle slightly past entry so it sits on lane
+      const spawnAngle = car.approachAngle;
+      circleCars.push({id: car.id, angle: spawnAngle, speed: steadyAngularSpeed, color: car.color});
+      score++;
+      updateHud();
+    } else {
+      // try again shortly
+      setTimeout(() => tryMergeFromOther(car), 300 + Math.random()*800);
+    }
+  }
+
+  // Compute minimal gap (angular space) at an entry angle by finding nearest car clockwise and counter-clockwise
+  function computeGapAtEntry(angle) {
+    if (circleCars.length === 0) return Math.PI*2;
+    // normalize angles to [0,2PI)
+    const a0 = (angle % (Math.PI*2) + Math.PI*2)%(Math.PI*2);
+    // get all car angles normalized
+    const normalized = circleCars.map(c => ((c.angle%(Math.PI*2))+Math.PI*2)%(Math.PI*2)).sort((x,y)=>x-y);
+    // find insertion point
+    let left = null, right = null;
+    for (let i=0;i<normalized.length;i++) {
+      if (normalized[i] >= a0) { right = normalized[i]; left = (i===0? normalized[normalized.length-1] : normalized[i-1]); break; }
+    }
+    if (right === null) { right = normalized[0]; left = normalized[normalized.length-1]; }
+    // gap between left and right moving clockwise from left to right
+    // when merging at a0, the limiting smaller gap is min(distance to next clockwise car, distance to previous anticlockwise car)
+    // compute clockwise distance from a0 to next car clockwise (right)
+    let distClock = right - a0; if (distClock < 0) distClock += Math.PI*2;
+    let distAnti = a0 - left; if (distAnti < 0) distAnti += Math.PI*2;
+    // the effective gap to fit is min(distClock, distAnti)
+    return Math.min(distClock, distAnti);
+  }
+
+  // Player actions
+  document.getElementById('btnA').addEventListener('click', () => spawnAtSouth());
+  document.getElementById('btnB').addEventListener('click', () => tryPlayerMerge());
+
+  // Also support touchstart so it's responsive on phones
+  document.getElementById('btnA').addEventListener('touchstart', (e)=>{ e.preventDefault(); spawnAtSouth(); });
+  document.getElementById('btnB').addEventListener('touchstart', (e)=>{ e.preventDefault(); tryPlayerMerge(); });
+
+  function spawnAtSouth() {
+    // add a waiting car to southern approach queue
+    approachQueue.push({id:'P'+(nextCarId++), color:'#06d6a0'});
+    updateHud();
+    // optionally limit queue size visually
+  }
+
+  function tryPlayerMerge() {
+    if (approachQueue.length === 0) return;
+    // check gap at south entry angle (south is PI/2)
+    const gap = computeGapAtEntry(entryAngle);
+    const car = approachQueue.shift();
+    updateHud();
+    if (gap >= mergeGapAngle) {
+      // successful merge: add to circle at entryAngle and increase score
+      circleCars.push({id: car.id, angle: entryAngle, speed: steadyAngularSpeed, color: car.color});
+      score++;
+      updateHud();
+    } else {
+      // crash: show crash animation at entry and increment crashes but do NOT end game
+      crashes++;
+      updateHud();
+      showCrashAtEntry(entryAngle);
+      // On crash we will still add a broken car to circle but mark it as crashed to avoid collisions
+      circleCars.push({id: car.id, angle: entryAngle, speed: steadyAngularSpeed*0.3, color:'#ff595e', crashed:true, life:120});
+    }
+  }
+
+  function updateHud() {
+    document.getElementById('score').innerText = score;
+    document.getElementById('crashCount').innerText = crashes;
+    document.getElementById('queueCount').innerText = approachQueue.length;
+  }
+
+  function showCrashAtEntry(angle) {
+    const p = polarToXY(angle);
+    // small explosion particles
+    const start = Date.now();
+    playFlash();
+    // draw temporary particles
+    const particles = [];
+    for (let i=0;i<14;i++) {
+      particles.push({
+        x:p.x, y:p.y,
+        vx:(Math.random()-0.5)*3,
+        vy:(Math.random()-0.5)*3,
+        life:20+Math.random()*30,
+        color: ['#ff9f1c','#ff595e','#ffffff'][Math.floor(Math.random()*3)]
+      });
+    }
+    explosions.push({particles, start});
+  }
+
+  // A light full-screen flash element
+  const flashEl = document.getElementById('flash');
+  function playFlash() {
+    flashEl.style.opacity = '1';
+    setTimeout(()=> flashEl.style.opacity = '0', 220);
+  }
+
+  // Explosion storage
+  const explosions = [];
+
+  // Main animation loop
+  let lastTime = performance.now();
+  function step(now) {
+    const dt = now - lastTime;
+    lastTime = now;
+
+    // spawn other approach cars at random-ish intervals (steady-ish)
+    if (now - lastOtherSpawn > spawnIntervalOther) {
+      if (Math.random() < 0.9) spawnOtherApproachCar();
+      lastOtherSpawn = now + Math.random()*800;
+    }
+
+    // Update circle cars
+    for (let c of circleCars) {
+      c.angle += c.speed; // steady clockwise
+      // wrap
+      c.angle = ((c.angle % (Math.PI*2)) + Math.PI*2) % (Math.PI*2);
+      if (c.crashed) {
+        c.life--;
+      }
+    }
+    // Remove crashed cars after life expires
+    for (let i = circleCars.length-1; i>=0; i--) {
+      if (circleCars[i].crashed && circleCars[i].life <= 0) circleCars.splice(i,1);
+    }
+
+    // Animation cleanup for old explosions
+    for (let i = explosions.length-1; i >= 0; i--) {
+      const ex = explosions[i];
+      // decay particles life
+      ex.particles = ex.particles.filter(p => (p.life -= 1) > 0);
+      if (ex.particles.length === 0) explosions.splice(i,1);
+    }
+
+    draw();
+    requestAnimationFrame(step);
+  }
+
+  function draw() {
+    // Clear
+    ctx.clearRect(0,0,W,H);
+
+    // Draw roundabout base
+    // shadow
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(center.x, center.y, outerR+8, 0, Math.PI*2);
+    ctx.fillStyle = 'rgba(20,30,60,0.03)';
+    ctx.fill();
+    ctx.restore();
+
+    // road ring
+    ctx.beginPath();
+    ctx.arc(center.x, center.y, outerR, 0, Math.PI*2);
+    ctx.arc(center.x, center.y, innerR, Math.PI*2, 0, true);
+    ctx.fillStyle = '#2d3748';
+    ctx.fill();
+
+    // center island
+    ctx.beginPath();
+    ctx.arc(center.x, center.y, innerR-8, 0, Math.PI*2);
+    ctx.fillStyle = '#2f855a';
+    ctx.fill();
+
+    // lane divider markings (dashes)
+    ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+    ctx.lineWidth = 4;
+    ctx.setLineDash([18,12]);
+    ctx.beginPath();
+    ctx.arc(center.x, center.y, laneR, 0, Math.PI*2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Draw approach roads (N,E,S,W)
+    drawApproach(-Math.PI/2,'N');
+    drawApproach(0,'E');
+    drawApproach(Math.PI,'W');
+    drawApproach(Math.PI/2,'S', true); // controlled approach highlighted
+
+    // Draw cars on circle
+    for (let c of circleCars) {
+      drawCarOnCircle(c);
+    }
+
+    // Draw waiting cars on south approach queue (stacked)
+    drawSouthQueue();
+
+    // Draw explosions
+    drawExplosions();
+  }
+
+  function drawApproach(angle,label,highlight=false) {
+    // draw a rectangular road leading to roundabout
+    const len = outerR + 80;
+    const w = 70;
+    const cos = Math.cos(angle), sin = Math.sin(angle);
+    const rx = center.x + cos*(innerR+len/2), ry = center.y + sin*(innerR+len/2);
+    ctx.save();
+    ctx.translate(rx,ry);
+    ctx.rotate(angle);
+    ctx.fillStyle = highlight ? '#d8f5e7' : '#eef2f6';
+    ctx.fillRect(-len/2, -w/2, len, w);
+    // lane divider
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([8,12]);
+    ctx.beginPath();
+    ctx.moveTo(-len/2+8,0); ctx.lineTo(len/2-8,0); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  function drawCarOnCircle(car) {
+    const p = polarToXY(car.angle);
+    // compute rotation so car is tangent to circle (angle + PI/2)
+    const rot = car.angle + Math.PI/2;
+    ctx.save();
+    ctx.translate(p.x,p.y);
+    ctx.rotate(rot);
+    // body
+    ctx.fillStyle = car.color;
+    // rounded rectangle
+    roundRect(ctx, -carLength/2, -carWidth/2, carLength, carWidth, 4);
+    ctx.fill();
+    // windows
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.fillRect(-6, -carWidth/2+2, 12, carWidth/2 - 4);
+    // small highlight if crashed
+    if (car.crashed) {
+      ctx.fillStyle = 'rgba(255,255,255,0.9)';
+      ctx.fillRect(0,-carWidth/2,3,carWidth);
+    }
+    ctx.restore();
+  }
+
+  function drawSouthQueue() {
+    const baseY = center.y + outerR + 38;
+    const x = center.x;
+    let offset = 0;
+    for (let i = 0; i < approachQueue.length; i++) {
+      const carX = x - (approachQueue.length*18)/2 + i*18;
+      ctx.save();
+      ctx.translate(carX, baseY);
+      roundRect(ctx, -carLength/2, -carWidth/2, carLength, carWidth, 4);
+      ctx.fillStyle = approachQueue[i].color;
+      ctx.fill();
+      ctx.restore();
+    }
+    // draw entry arrow
+    ctx.save();
+    ctx.translate(center.x, center.y + outerR + 18);
+    ctx.fillStyle = '#1a202c';
+    ctx.beginPath();
+    ctx.moveTo(-12, -6); ctx.lineTo(12, -6); ctx.lineTo(0, 8); ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawExplosions() {
+    for (const ex of explosions) {
+      for (const p of ex.particles) {
+        ctx.beginPath();
+        ctx.fillStyle = p.color;
+        ctx.arc(p.x, p.y, 3, 0, Math.PI*2);
+        ctx.fill();
+        p.x += p.vx;
+        p.y += p.vy;
+      }
+    }
+  }
+
+  function roundRect(ctx, x, y, w, h, r) {
+    const min = Math.min(w/2, h/2);
+    if (r > min) r = min;
+    ctx.beginPath();
+    ctx.moveTo(x+r, y);
+    ctx.arcTo(x+w, y, x+w, y+h, r);
+    ctx.arcTo(x+w, y+h, x, y+h, r);
+    ctx.arcTo(x, y+h, x, y, r);
+    ctx.arcTo(x, y, x+w, y, r);
+    ctx.closePath();
+  }
+
+  // Initialize update HUD
+  updateHud();
+  requestAnimationFrame(step);
+
+  // Instructions: enable keyboard shortcuts for desktop testing
+  window.addEventListener('keydown', (e)=>{
+    if (e.key === 'a' || e.key === 'A') spawnAtSouth();
+    if (e.key === 'b' || e.key === 'B') tryPlayerMerge();
+  });
+
+  // Resize canvas for mobile while preserving internal coords
+  function fitCanvas() {
+    const maxW = Math.min(window.innerWidth - 28, 720);
+    const maxH = Math.min(window.innerHeight - 200, 720);
+    const size = Math.min(maxW, maxH);
+    canvas.style.width = size + 'px';
+    canvas.style.height = size + 'px';
+  }
+  window.addEventListener('resize', fitCanvas);
+  fitCanvas();
+
+  // small mobile-friendly behavior: long-press A to spawn repeatedly
+  let spawnIntervalTimer = null;
+  document.getElementById('btnA').addEventListener('pointerdown', ()=>{
+    spawnIntervalTimer = setInterval(()=> spawnAtSouth(), 350);
+  });
+  document.getElementById('btnA').addEventListener('pointerup', ()=>{ clearInterval(spawnIntervalTimer); spawnIntervalTimer=null; });
+  document.getElementById('btnA').addEventListener('pointerleave', ()=>{ clearInterval(spawnIntervalTimer); spawnIntervalTimer=null; });
+
+  // Accessibility hint
+  canvas.setAttribute('aria-label','Roundabout merge game. Button A spawn a car on south. Button B attempt merge.');
+
+  // Done
+})();
+</script>
+</body>
+</html>
